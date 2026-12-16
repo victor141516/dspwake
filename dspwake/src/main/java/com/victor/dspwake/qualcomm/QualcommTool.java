@@ -1,6 +1,6 @@
 package com.victor.dspwake.qualcomm;
 
-import com.qualcomm.listen.ListenSoundModel;
+import com.qualcomm.listen.ListenAdapter;
 import com.qualcomm.listen.ListenTypes;
 
 import java.io.File;
@@ -19,6 +19,8 @@ import java.nio.file.Files;
  *      Builds a user-defined keyword (UDK) model from 5 recordings with liblistenjni.qti.so.
  *      Needs BOOTCLASSPATH=$BOOTCLASSPATH:<apk> (not CLASSPATH): classes on the boot class path
  *      link native code in the default namespace, which can reach libdl_android.so.
+ *  extract <in> <out>
+ *      Extracts the SVA first stage directly from an SML v3 model.
  *  chip <libDir> <in> <out>
  *      Repacks the UDK model into the first-stage model the Sound Trigger HAL loads, using
  *      Qualcomm Voice Assist's own codec. Needs CLASSPATH=<codec.dex>:<apk>.
@@ -27,13 +29,21 @@ import java.nio.file.Files;
  * Approach and clip format from github.com/JPInert/android-dsp-wakeword.
  */
 public class QualcommTool {
-    static final String LISTEN_JNI = "/system_ext/lib64/liblistenjni.qti.so";
+    private static void loadListen() {
+        ListenRuntime runtime = android.os.Process.is64Bit() ? ListenRuntime.ARM64 : ListenRuntime.ARM32;
+        System.load(runtime.getJni());
+    }
 
     public static void main(String[] a) {
         try {
             switch (a[0]) {
                 case "probe": probe(); break;
                 case "udk": udk(a); break;
+                case "extract":
+                    byte[] model = Files.readAllBytes(new File(a[1]).toPath());
+                    Files.write(new File(a[2]).toPath(), FirstStage.extract(model));
+                    System.out.println("RESULT ok");
+                    break;
                 case "chip": chip(a); break;
                 default: System.out.println("RESULT error comando desconocido");
             }
@@ -77,7 +87,7 @@ public class QualcommTool {
             if (Integer.parseInt(out) < 3) throw new IllegalStateException("faltan permisos de sistema");
             return "CAPTURE_AUDIO_HOTWORD, MANAGE_VOICE_KEYPHRASES, MANAGE_ROLE_HOLDERS";
         });
-        System.load(LISTEN_JNI);
+        loadListen();
         System.out.println("RESULT ok");
     }
 
@@ -89,13 +99,13 @@ public class QualcommTool {
     }
 
     static void udk(String[] a) throws Exception {
-        System.load(LISTEN_JNI);
+        loadListen();
         ByteBuffer lm = ByteBuffer.wrap(Files.readAllBytes(new File(a[1]).toPath()));
         String kw = a[2];
         int n = a.length - 4;
         ShortBuffer[] recs = new ShortBuffer[n];
         for (int i = 0; i < n; i++) recs[i] = ShortBuffer.wrap(prepare(read(a[4 + i])));
-        int size = ListenSoundModel.nativeGetUdkSmSize(kw, "user", recs, lm);
+        int size = ListenAdapter.getUdkSmSize(kw, "user", recs, lm);
         if (size <= 0) {
             System.out.println("RESULT error " + (size == -25 ? "Qualcomm no oye voz clara en alguna grabación" : "tamaño " + size));
             return;
@@ -104,7 +114,7 @@ public class QualcommTool {
         lm.rewind();
         ByteBuffer out = ByteBuffer.allocate(size);
         ListenTypes.ConfidenceData conf = new ListenTypes.ConfidenceData();
-        int st = ListenSoundModel.nativeCreateUdkSm(kw, "user", n, recs, lm, out, conf);
+        int st = ListenAdapter.createUdkSm(kw, "user", recs, lm, out, conf);
         if (st != 0) { System.out.println("RESULT error createUdkSm " + st); return; }
         int len = out.position() > 0 ? out.position() : out.capacity();
         Files.write(new File(a[3]).toPath(), java.util.Arrays.copyOf(out.array(), len));

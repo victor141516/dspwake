@@ -25,22 +25,26 @@ import java.nio.ByteOrder
 internal object QualcommBackend : DspWake.Backend {
     override val id = "qualcomm-sva-udk"
     override val platform = Platform.QUALCOMM
-    const val LISTEN_JNI = "/system_ext/lib64/liblistenjni.qti.so"
-    const val UDK_ENGINE = "/vendor/lib64/libcapiv2udk7vendor.so"
 
     override fun checks(ctx: Context): List<Check> {
         ShizukuLink.init(ctx)
-        val out = mutableListOf<Check>()
-        out += Check("Librería Qualcomm Listen", File(LISTEN_JNI).exists(), LISTEN_JNI)
-        out += Check("Motor UDK del DSP", if (File(UDK_ENGINE).exists()) true else null,
-            if (File(UDK_ENGINE).exists()) UDK_ENGINE else "$UDK_ENGINE no visible desde la app")
+        val runtime = ListenRuntime.find() ?: return listOf(
+            Check("Librería Qualcomm Listen", false, "Falta liblistenjni.qti.so o su app_process de 32 o 64 bits")
+        )
+        val out = mutableListOf(Check("Librería Qualcomm Listen", true, runtime.jni))
+        val engine = File(runtime.engine)
+        out += if (engine.exists()) {
+            Check("Motor UDK del DSP", true, engine.path)
+        } else {
+            Check("Motor UDK del DSP", null, "$engine no visible desde la app")
+        }
         if (!ShizukuLink.granted()) {
             out += Check("Shizuku", null, "Sin Shizuku no se pueden comprobar el chip ni las APIs ocultas")
             return out
         }
         // Hidden APIs and the DSP module can only be checked from a shell process.
         val apk = ctx.applicationInfo.sourceDir
-        val res = ShizukuLink.shell("BOOTCLASSPATH=\$BOOTCLASSPATH:$apk timeout 30 app_process / " +
+        val res = ShizukuLink.shell("BOOTCLASSPATH=\$BOOTCLASSPATH:$apk timeout 30 ${runtime.process} / " +
             "${QualcommTool::class.java.name} probe 2>&1 | grep -E '^(CHECK|RESULT)'")
         if (res == null) {
             out += Check("Shizuku", null, "No se pudo conectar con el servicio de Shizuku")
@@ -193,8 +197,9 @@ internal class QualcommWakeEngine(private val ctx: Context) : WakeWordEngine, Qu
         return entry.toWord()
     }
 
-    /** Runs Qualcomm's UDK builder and codec as the shell. Returns (chip model, quality). */
+    /** Builds the UDK and extracts the first stage as the shell. Returns (chip model, quality). */
     private fun buildModel(chipId: Int, name: String, recordings: List<ShortArray>): Pair<ByteArray, Int> {
+        val runtime = ListenRuntime.find() ?: throw WakeWordException("Falta Qualcomm Listen para este dispositivo")
         val ext = File(ctx.getExternalFilesDir(null), "dspwake-train").apply { deleteRecursively(); mkdirs() }
         recordings.forEachIndexed { i, pcm ->
             val bb = ByteBuffer.allocate(pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -202,15 +207,16 @@ internal class QualcommWakeEngine(private val ctx: Context) : WakeWordEngine, Qu
             File(ext, "s$i.pcm").writeBytes(bb.array())
         }
         val apk = ctx.applicationInfo.sourceDir
-        val q = QualcommFiles.dir(ctx).absolutePath
+        val (q, codec) = QualcommFiles.unpack(ctx)
         val work = "${Assistant.home(ctx.packageName)}/train/$chipId"
         val kw = name.replace(Regex("[^\\p{L}\\p{N} ]"), "").ifBlank { "word" }
         val tool = QualcommTool::class.java.name
+        val (classpath, converter) = if (codec != null) "$codec:$apk" to "chip $q/lib" else apk to "extract"
         val out = ShizukuLink.shell(
             "rm -rf $work && mkdir -p $work && cp ${ext.absolutePath}/*.pcm $work/ && " +
-                "BOOTCLASSPATH=\$BOOTCLASSPATH:$apk timeout 120 app_process / $tool udk $q/default.lm '$kw' $work/model.udk $work/*.pcm 2>&1 " +
-                "| grep -E '^(RESULT|SCORE)'; [ -f $work/model.udk ] && CLASSPATH=$q/codec.dex:$apk timeout 60 app_process / " +
-                "$tool chip $q/lib $work/model.udk $work/model.chip 2>&1 | grep '^RESULT'"
+                "BOOTCLASSPATH=\$BOOTCLASSPATH:$apk timeout 120 ${runtime.process} / $tool udk $q/default.lm '$kw' $work/model.udk $work/*.pcm 2>&1 " +
+                "| grep -E '^(RESULT|SCORE)'; [ -f $work/model.udk ] && CLASSPATH=$classpath timeout 60 app_process / " +
+                "$tool $converter $work/model.udk $work/model.chip 2>&1 | grep '^RESULT'"
         ) ?: throw WakeWordException("Shizuku no está conectado")
         ext.deleteRecursively()
         out.lines().firstOrNull { it.startsWith("RESULT error") }?.let { throw WakeWordException(it.removePrefix("RESULT error ")) }
